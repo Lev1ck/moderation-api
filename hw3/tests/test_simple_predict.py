@@ -1,0 +1,78 @@
+import os
+
+import asyncpg
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from hw3.app import DEFAULT_DSN, app, get_connection
+from hw3.repositories import ItemRepository, UserRepository
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+async def connection():
+    conn = await asyncpg.connect(os.getenv("DATABASE_URL", DEFAULT_DSN))
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        yield conn
+    finally:
+        await transaction.rollback()
+        await conn.close()
+
+
+@pytest.fixture
+async def client(connection):
+    app.dependency_overrides[get_connection] = lambda: connection
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+            yield api
+    finally:
+        del app.dependency_overrides[get_connection]
+
+
+@pytest.fixture
+def create_ad(connection):
+    async def create(verified, images):
+        seller = await UserRepository(connection).create("Иван", "Петров", verified, 2)
+        item = await ItemRepository(connection).create(seller, "Велосипед", "С пробегом", 3, images)
+        return seller, item
+    return create
+
+
+@pytest.mark.parametrize("verified,images,expected", [
+    (False, 0, True), (True, 0, False), (False, 1, False),
+])
+async def test_simple_predict(client, create_ad, verified, images, expected):
+    _, item = await create_ad(verified, images)
+    response = await client.post("/simple_predict", params={"item_id": item})
+    assert response.status_code == 200
+    assert response.json() is expected
+
+
+async def test_create_and_read(connection, create_ad):
+    seller, item = await create_ad(True, 2)
+    user = await connection.fetchrow("SELECT * FROM users WHERE id = $1", seller)
+    assert dict(user) == dict(id=seller, first_name="Иван", last_name="Петров",
+                              is_verified=True, violations_qty=2)
+    ad = await ItemRepository(connection).for_prediction(item)
+    assert ad.model_dump() == dict(item_id=item, seller_id=seller, is_verified_seller=True,
+                                   name="Велосипед", description="С пробегом", category=3, images_qty=2)
+
+
+async def test_missing_item(client, connection, create_ad):
+    _, item = await create_ad(False, 0)
+    await connection.execute("DELETE FROM items WHERE id = $1", item)
+    assert (await client.post("/simple_predict", params={"item_id": item})).status_code == 404
+
+
+@pytest.mark.parametrize("value", [None, "", "abc", "1.5", "0", "-1", "2147483648"])
+async def test_invalid_id(client, value):
+    params = {} if value is None else {"item_id": value}
+    assert (await client.post("/simple_predict", params=params)).status_code == 400
