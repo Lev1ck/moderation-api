@@ -1,0 +1,190 @@
+import asyncio
+import base64
+import json
+import logging
+import random
+from datetime import datetime, timezone
+from uuid import UUID
+
+import asyncpg
+from aiokafka import TopicPartition
+from aiokafka.errors import KafkaError
+from pydantic import ValidationError
+
+from hw3.database import get_pg_connection
+from hw3.moderation_tasks import ModerationTaskRepository
+from hw3.repositories import ItemRepository
+from hw3.schemas import MAX_ID, ModerationEvent
+from hw3.settings import MODERATION_DLQ_TOPIC
+from jobs.kafka import get_kafka_consumer, get_kafka_producer
+from routers.predict import get_service
+
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_S = 0.5
+BACKOFF_CAP_S = 10.0
+BACKOFF_JITTER_S = 0.5
+MODEL_TIMEOUT_S = 15
+RECONNECT_INTERVAL_S = 5
+DLQ_TIMEOUT_S = 10
+
+logger = logging.getLogger(__name__)
+
+
+class TemporaryModerationError(Exception):
+    attempts = 1
+
+
+class PermanentModerationError(Exception):
+    attempts = 1
+
+
+RETRYABLE_ERRORS = (
+    TemporaryModerationError, TimeoutError, OSError,
+    asyncpg.PostgresConnectionError, asyncpg.InterfaceError,
+    asyncpg.CannotConnectNowError, asyncpg.TooManyConnectionsError,
+    asyncpg.SerializationError, asyncpg.DeadlockDetectedError,
+)
+
+
+def parse_event(raw: bytes) -> ModerationEvent:
+    try:
+        return ModerationEvent.model_validate_json(raw)
+    except (ValidationError, TypeError, ValueError) as error:
+        raise PermanentModerationError(f"Invalid event: {error}") from error
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(BACKOFF_BASE_S * 2 ** attempt, BACKOFF_CAP_S) + random.uniform(0, BACKOFF_JITTER_S)
+
+
+async def predict_item(connection: asyncpg.Connection, item_id: int) -> bool:
+    ad = await ItemRepository(connection).for_prediction(item_id)
+    if ad is None:
+        raise PermanentModerationError(f"Item {item_id} not found")
+    return await asyncio.wait_for(
+        asyncio.to_thread(get_service().predict, ad), timeout=MODEL_TIMEOUT_S,
+    )
+
+
+async def handle_event(connection: asyncpg.Connection, event: ModerationEvent) -> bool:
+    tasks = ModerationTaskRepository(connection)
+    async with connection.transaction():
+        if not await tasks.claim_event(event.event_id):
+            logger.info("Duplicate event_id=%s skipped", event.event_id)
+            return False
+
+        task = await tasks.get_for_update(event.task_id)
+        if task is None or task["item_id"] != event.item_id:
+            raise PermanentModerationError(f"Invalid task {event.task_id} for item {event.item_id}")
+        if task["status"] != "pending":
+            logger.info("Task %s is already finalized", event.task_id)
+            return False
+
+        result = await predict_item(connection, event.item_id)
+        await tasks.complete(event.task_id, result)
+        return True
+
+
+async def handle_with_retry(event: ModerationEvent) -> bool:
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            async with get_pg_connection() as connection:
+                return await handle_event(connection, event)
+        except RETRYABLE_ERRORS as error:
+            logger.warning("Temporary error, attempt %s/%s: %s", attempt + 1, MAX_ATTEMPTS, error)
+            if attempt + 1 == MAX_ATTEMPTS:
+                failure = TemporaryModerationError(str(error) or type(error).__name__)
+                failure.attempts = attempt + 1
+                raise failure from error
+            await asyncio.sleep(backoff_delay(attempt))
+        except PermanentModerationError as error:
+            error.attempts = attempt + 1
+            raise
+        except Exception as error:
+            failure = PermanentModerationError(str(error) or type(error).__name__)
+            failure.attempts = attempt + 1
+            raise failure from error
+
+
+def original_message(raw: bytes):
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError, TypeError):
+        return {"encoding": "base64", "data": base64.b64encode(raw).decode("ascii")} if raw is not None else None
+
+
+async def send_to_dlq(producer, msg, error: Exception, attempts: int) -> None:
+    await asyncio.wait_for(
+        producer.send_and_wait(
+            MODERATION_DLQ_TOPIC,
+            key=msg.key,
+            value={
+                "original": original_message(msg.value),
+                "error_type": type(error).__name__,
+                "error": str(error),
+                "attempts": attempts,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "source": {"topic": msg.topic, "partition": msg.partition, "offset": msg.offset},
+            },
+        ),
+        timeout=DLQ_TIMEOUT_S,
+    )
+
+
+async def finalize_failure(producer, msg, error: Exception) -> None:
+    original = original_message(msg.value)
+    data = original if isinstance(original, dict) else {}
+    task_id = data.get("task_id")
+    if type(task_id) is not int or not 1 <= task_id <= MAX_ID:
+        task_id = None
+    try:
+        event_id = UUID(data["event_id"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        event_id = None
+
+    if event_id is None and task_id is None:
+        await send_to_dlq(producer, msg, error, error.attempts)
+        return
+
+    async with get_pg_connection() as connection:
+        async with connection.transaction():
+            tasks = ModerationTaskRepository(connection)
+            if event_id is not None and not await tasks.claim_event(event_id):
+                logger.info("Duplicate failed event_id=%s skipped", event_id)
+                return
+            await send_to_dlq(producer, msg, error, error.attempts)
+            if task_id is not None:
+                await tasks.fail(task_id, str(error))
+
+
+async def process_message(producer, msg) -> None:
+    try:
+        event = parse_event(msg.value)
+        await handle_with_retry(event)
+    except (TemporaryModerationError, PermanentModerationError) as error:
+        logger.warning("Moderation failed: %s", error)
+        await finalize_failure(producer, msg, error)
+
+
+async def consume_message(consumer, producer, msg) -> None:
+    await process_message(producer, msg)
+    await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
+
+
+async def main() -> None:
+    while True:
+        try:
+            async with get_kafka_producer() as producer, get_kafka_consumer() as consumer:
+                async for msg in consumer:
+                    await consume_message(consumer, producer, msg)
+        except (KafkaError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
+            logger.warning("Worker unavailable: %s; retrying", error)
+            await asyncio.sleep(RECONNECT_INTERVAL_S)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

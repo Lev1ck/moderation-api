@@ -51,3 +51,7 @@ python -m pytest -q
 - `services/moderation.py` — бизнес-логика
 - `repositories/moderation.py` — источник параметра правила (пока in-memory, без БД)
 - `tests/` — тесты HTTP API и сервиса
+
+## ДЗ 4
+
+[Асинхронная модерация: запуск, Kafka, worker, relay, мониторинг и тесты](hw4/README.md).
