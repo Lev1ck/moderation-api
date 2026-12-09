@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import random
+import signal
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -171,15 +172,40 @@ async def consume_message(consumer, producer, msg) -> None:
     await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
 
 
+async def consume_until_stopped(consumer, producer, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        batches = await consumer.getmany(timeout_ms=500, max_records=1)
+        for messages in batches.values():
+            for msg in messages:
+                if stop.is_set():
+                    return
+                await consume_message(consumer, producer, msg)
+
+
 async def main() -> None:
-    while True:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for sig in signals:
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        await run_worker(stop)
+    finally:
+        for sig in signals:
+            loop.remove_signal_handler(sig)
+
+
+async def run_worker(stop: asyncio.Event) -> None:
+    while not stop.is_set():
         try:
             async with get_kafka_producer() as producer, get_kafka_consumer() as consumer:
-                async for msg in consumer:
-                    await consume_message(consumer, producer, msg)
+                await consume_until_stopped(consumer, producer, stop)
         except (KafkaError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
             logger.warning("Worker unavailable: %s; retrying", error)
-            await asyncio.sleep(RECONNECT_INTERVAL_S)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=RECONNECT_INTERVAL_S)
+            except TimeoutError:
+                pass
 
 
 if __name__ == "__main__":

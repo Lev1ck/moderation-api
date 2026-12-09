@@ -31,3 +31,36 @@ jobs:
         working-directory: hw3
       - run: python -m pytest -q tests hw3/tests
       - run: python -m pytest -q tests hw3/tests
+
+  scaling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r hw3/requirements.txt playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: docker compose up -d --wait
+        working-directory: hw3
+      - run: sh hw3/docker/redpanda/create_topics.sh
+      - name: Verify three workers and capture Consumer Groups
+        run: |
+          mkdir -p logs
+          python -m jobs.moderation_worker > logs/worker-1.log 2>&1 & W1=$!
+          python -m jobs.moderation_worker > logs/worker-2.log 2>&1 & W2=$!
+          python -m jobs.moderation_worker > logs/worker-3.log 2>&1 & W3=$!
+          trap 'kill -TERM "$W1" "$W2" "$W3" 2>/dev/null || true' EXIT
+          python hw4/capture_consumer_groups.py
+          kill -TERM "$W1" "$W2" "$W3"
+          wait "$W1"
+          wait "$W2"
+          wait "$W3"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consumer-groups
+          path: logs/
+      - run: docker compose down -v
+        if: always()
+        working-directory: hw3
