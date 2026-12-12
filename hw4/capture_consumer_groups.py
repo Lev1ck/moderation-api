@@ -9,6 +9,7 @@ from aiokafka.partitioner import DefaultPartitioner
 
 from hw3.database import get_pg_connection
 from hw3.moderation_tasks import ModerationTaskRepository
+from hw3.prediction_storage import get_redis_storage
 from hw3.repositories import ItemRepository, UserRepository
 from hw3.settings import CONSUMER_GROUP as GROUP, KAFKA_BOOTSTRAP, MODERATION_TOPIC as TOPIC
 from jobs.kafka import get_kafka_producer
@@ -51,14 +52,14 @@ async def wait_for_assignment(admin):
 
 async def publish_demo_tasks():
     tasks = {}
-    async with get_pg_connection() as connection:
+    async with get_pg_connection() as connection, get_redis_storage() as cache:
         seller = await UserRepository(connection).create("Demo", "Worker", False)
         items = ItemRepository(connection)
         for _ in range(100):
             item_id = await items.create(seller, "Demo ad", "Scaling check", 1, 0)
             partition = DefaultPartitioner()(str(item_id).encode(), PARTITIONS, PARTITIONS)
             if partition not in tasks:
-                tasks[partition] = await ModerationTaskRepository(connection).create(item_id)
+                tasks[partition] = await ModerationTaskRepository(connection, cache).create(item_id)
             if len(tasks) == len(PARTITIONS):
                 break
     if len(tasks) != len(PARTITIONS):

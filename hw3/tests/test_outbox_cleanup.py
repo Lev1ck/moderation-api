@@ -7,7 +7,7 @@ from hw3.database import get_pg_connection
 from jobs import outbox_cleanup as cleanup
 from hw3.tests.test_simple_predict import anyio_backend, connection
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 @pytest.fixture

@@ -33,7 +33,17 @@ class ItemRepository:
             """SELECT i.id AS item_id, i.seller_id, u.is_verified AS is_verified_seller,
                       i.name, i.description, i.category, i.images_qty
                FROM items i JOIN users u ON u.id = i.seller_id
-               WHERE i.id = $1""",
+               WHERE i.id = $1 AND NOT i.is_closed""",
             item_id,
         )
         return PredictionRequest(**row) if row else None
+
+    async def is_closed(self, item_id: int) -> bool:
+        return bool(await self.connection.fetchval(
+            "SELECT is_closed FROM items WHERE id = $1", item_id,
+        ))
+
+    async def mark_closed(self, item_id: int) -> bool:
+        return await self.connection.fetchval(
+            "UPDATE items SET is_closed = true WHERE id = $1 RETURNING id", item_id,
+        ) is not None

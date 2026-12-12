@@ -11,9 +11,11 @@ import asyncpg
 from aiokafka import TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 
 from hw3.database import get_pg_connection
 from hw3.moderation_tasks import ModerationTaskRepository
+from hw3.prediction_storage import RedisPredictionStorage, get_redis_storage
 from hw3.repositories import ItemRepository
 from hw3.schemas import MAX_ID, ModerationEvent
 from hw3.settings import MODERATION_DLQ_TOPIC
@@ -63,18 +65,22 @@ async def predict_item(connection: asyncpg.Connection, item_id: int) -> bool:
     if ad is None:
         raise PermanentModerationError(f"Item {item_id} not found")
     return await asyncio.wait_for(
-        asyncio.to_thread(get_service().predict, ad), timeout=MODEL_TIMEOUT_S,
+        get_service().predict_async(ad), timeout=MODEL_TIMEOUT_S,
     )
 
 
-async def handle_event(connection: asyncpg.Connection, event: ModerationEvent) -> bool:
-    tasks = ModerationTaskRepository(connection)
-    async with connection.transaction():
+async def handle_event(connection: asyncpg.Connection, event: ModerationEvent,
+                       cache: RedisPredictionStorage) -> bool:
+    tasks = ModerationTaskRepository(connection, cache)
+    async with tasks.mutation(event.task_id):
         if not await tasks.claim_event(event.event_id):
             logger.info("Duplicate event_id=%s skipped", event.event_id)
             return False
 
         task = await tasks.get_for_update(event.task_id)
+        if task is None and await ItemRepository(connection).is_closed(event.item_id):
+            logger.info("Closed item %s: task %s skipped", event.item_id, event.task_id)
+            return False
         if task is None or task["item_id"] != event.item_id:
             raise PermanentModerationError(f"Invalid task {event.task_id} for item {event.item_id}")
         if task["status"] != "pending":
@@ -89,8 +95,8 @@ async def handle_event(connection: asyncpg.Connection, event: ModerationEvent) -
 async def handle_with_retry(event: ModerationEvent) -> bool:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            async with get_pg_connection() as connection:
-                return await handle_event(connection, event)
+            async with get_pg_connection() as connection, get_redis_storage() as cache:
+                return await handle_event(connection, event, cache)
         except RETRYABLE_ERRORS as error:
             logger.warning("Temporary error, attempt %s/%s: %s", attempt + 1, MAX_ATTEMPTS, error)
             if attempt + 1 == MAX_ATTEMPTS:
@@ -98,6 +104,8 @@ async def handle_with_retry(event: ModerationEvent) -> bool:
                 failure.attempts = attempt + 1
                 raise failure from error
             await asyncio.sleep(backoff_delay(attempt))
+        except RedisError:
+            raise
         except PermanentModerationError as error:
             error.attempts = attempt + 1
             raise
@@ -147,9 +155,10 @@ async def finalize_failure(producer, msg, error: Exception) -> None:
         await send_to_dlq(producer, msg, error, error.attempts)
         return
 
-    async with get_pg_connection() as connection:
-        async with connection.transaction():
-            tasks = ModerationTaskRepository(connection)
+    async with get_pg_connection() as connection, get_redis_storage() as cache:
+        tasks = ModerationTaskRepository(connection, cache)
+        transaction = tasks.mutation(task_id) if task_id is not None else connection.transaction()
+        async with transaction:
             if event_id is not None and not await tasks.claim_event(event_id):
                 logger.info("Duplicate failed event_id=%s skipped", event_id)
                 return
@@ -200,7 +209,7 @@ async def run_worker(stop: asyncio.Event) -> None:
         try:
             async with get_kafka_producer() as producer, get_kafka_consumer() as consumer:
                 await consume_until_stopped(consumer, producer, stop)
-        except (KafkaError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
+        except (KafkaError, RedisError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
             logger.warning("Worker unavailable: %s; retrying", error)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=RECONNECT_INTERVAL_S)

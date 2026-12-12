@@ -55,3 +55,7 @@ python -m pytest -q
 ## ДЗ 4
 
 [Асинхронная модерация: запуск, Kafka, worker, relay, мониторинг и тесты](hw4/README.md).
+
+## ДЗ 5
+
+[Redis, закрытие объявлений и тестирование](hw5/README.md).

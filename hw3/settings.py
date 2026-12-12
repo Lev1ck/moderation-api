@@ -9,3 +9,7 @@ CONSUMER_GROUP = "moderation-worker"
 
 def get_dsn() -> str:
     return os.getenv("DATABASE_URL", DEFAULT_DSN)
+
+
+def get_redis_url() -> str:
+    return os.getenv("REDIS_URL", "redis://localhost:6379/0")

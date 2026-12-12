@@ -23,7 +23,7 @@ async def predict(
     service: ModerationService = Depends(get_service),
 ) -> bool:
     try:
-        result = service.predict(ad)
+        result = await service.predict_async(ad)
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Prediction failed") from exc
     background_tasks.add_task(audit_prediction, ad.item_id, result, "/predict")

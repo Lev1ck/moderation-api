@@ -1,13 +1,15 @@
 import os
+from uuid import uuid4
 
 import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from hw3.app import DEFAULT_DSN, app, get_connection
+from hw3.app import DEFAULT_DSN, app, get_cache, get_connection, get_pool
+from hw3.prediction_storage import get_redis_storage
 from hw3.repositories import ItemRepository, UserRepository
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 @pytest.fixture
@@ -28,13 +30,28 @@ async def connection():
 
 
 @pytest.fixture
-async def client(connection):
+async def cache():
+    async with get_redis_storage() as storage:
+        storage.prefix = f"test:moderation:{uuid4()}"
+        try:
+            yield storage
+        finally:
+            keys = [key async for key in storage.client.scan_iter(match=f"{storage.prefix}:*")]
+            if keys:
+                await storage.client.delete(*keys)
+
+
+@pytest.fixture
+async def client(connection, cache):
     app.dependency_overrides[get_connection] = lambda: connection
+    app.dependency_overrides[get_pool] = lambda: connection
+    app.dependency_overrides[get_cache] = lambda: cache
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
             yield api
     finally:
-        del app.dependency_overrides[get_connection]
+        for dependency in (get_connection, get_pool, get_cache):
+            del app.dependency_overrides[dependency]
 
 
 @pytest.fixture
