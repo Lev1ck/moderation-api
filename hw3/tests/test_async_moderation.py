@@ -14,19 +14,24 @@ from hw3.settings import MODERATION_TOPIC, MODERATION_DLQ_TOPIC
 from jobs import moderation_worker as worker, outbox_relay as relay, moderation_monitor as monitor
 from services import audit
 
-from hw3.tests.test_simple_predict import anyio_backend, connection, client, create_ad
+from hw3.tests.test_simple_predict import anyio_backend, connection, client, create_ad, cache
 
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-def job_db(connection, monkeypatch):
+def job_db(connection, cache, monkeypatch):
     @asynccontextmanager
     async def connect():
         yield connection
 
     for module in (worker, relay, monitor):
         monkeypatch.setattr(module, "get_pg_connection", connect)
+    @asynccontextmanager
+    async def redis_storage():
+        yield cache
+
+    monkeypatch.setattr(worker, "get_redis_storage", redis_storage)
     monkeypatch.setattr(worker.asyncio, "sleep", AsyncMock())
 
 
@@ -59,6 +64,7 @@ def consumer():
     return SimpleNamespace(commit=AsyncMock())
 
 
+@pytest.mark.integration
 async def test_create_task(client, connection, task):
     item, task_id = task
     row = await connection.fetchrow(
@@ -84,41 +90,47 @@ async def test_create_task(client, connection, task):
     {}, {"item_id": None}, {"item_id": True}, {"item_id": "1"}, {"item_id": 1.5},
     {"item_id": 0}, {"item_id": -1}, {"item_id": 2147483648}, {"item_id": 1, "extra": 1},
 ])
+@pytest.mark.integration
 async def test_invalid_body(client, body):
     assert (await client.post("/async_predict", json=body)).status_code == 400
 
 
 @pytest.mark.parametrize("value", ["abc", "1.5", "0", "-1", "2147483648"])
+@pytest.mark.integration
 async def test_invalid_task_id(client, value):
     assert (await client.get(f"/moderation_result/{value}")).status_code == 400
 
 
+@pytest.mark.integration
 async def test_missing_item(client, connection, create_ad):
     _, item = await create_ad(False, 0)
     await connection.execute("DELETE FROM items WHERE id = $1", item)
     assert (await client.post("/async_predict", json={"item_id": item})).status_code == 404
 
 
+@pytest.mark.integration
 async def test_missing_task(client, connection, task):
     _, task_id = task
     await connection.execute("DELETE FROM moderation_results WHERE id = $1", task_id)
     assert (await client.get(f"/moderation_result/{task_id}")).status_code == 404
 
 
-async def test_atomic_create(connection, create_ad, monkeypatch):
+@pytest.mark.integration
+async def test_atomic_create(connection, create_ad, monkeypatch, cache):
     _, item = await create_ad(False, 0)
     before = await connection.fetchval("SELECT count(*) FROM outbox")
     async def fail(self, *args, **kwargs):
         await self.connection.execute("SELECT 1 / 0")
     monkeypatch.setattr(OutboxRepository, "insert", fail)
     with pytest.raises(Exception, match="division by zero"):
-        await ModerationTaskRepository(connection).create(item)
+        await ModerationTaskRepository(connection, cache).create(item)
     assert await connection.fetchval(
         "SELECT count(*) FROM moderation_results WHERE item_id = $1", item,
     ) == 0
     assert await connection.fetchval("SELECT count(*) FROM outbox") == before
 
 
+@pytest.mark.integration
 async def test_relay(connection, task, job_db, producer):
     item, task_id = task
     await connection.execute("UPDATE outbox SET published_at = now()")
@@ -138,6 +150,7 @@ async def test_relay(connection, task, job_db, producer):
     producer.send_and_wait.assert_awaited_once()
 
 
+@pytest.mark.integration
 async def test_relay_failure(connection, task, job_db, producer):
     _, task_id = task
     await connection.execute("UPDATE outbox SET published_at = now() WHERE (payload->>'task_id')::int <> $1", task_id)
@@ -149,6 +162,7 @@ async def test_relay_failure(connection, task, job_db, producer):
     ) is None
 
 
+@pytest.mark.integration
 async def test_duplicate(client, connection, task, message, job_db, producer, consumer, monkeypatch):
     spy = AsyncMock(wraps=worker.predict_item)
     monkeypatch.setattr(worker, "predict_item", spy)
@@ -170,6 +184,7 @@ async def test_duplicate(client, connection, task, message, job_db, producer, co
     ([worker.PermanentModerationError("deleted")], "failed", 1),
     ([worker.TemporaryModerationError("timeout")] * 3, "failed", 3),
 ])
+@pytest.mark.integration
 async def test_retry(client, task, message, job_db, producer, consumer, monkeypatch,
                      failures, expected_status, attempts):
     predict = AsyncMock(side_effect=failures)
@@ -197,6 +212,7 @@ async def test_retry(client, task, message, job_db, producer, consumer, monkeypa
         assert datetime.fromisoformat(kwargs["value"]["failed_at"]).tzinfo is not None
 
 
+@pytest.mark.integration
 async def test_deleted_item(client, connection, task, message, job_db, producer, consumer):
     await connection.execute("DELETE FROM items WHERE id = $1", task[0])
     await worker.consume_message(consumer, producer, message)
@@ -206,6 +222,7 @@ async def test_deleted_item(client, connection, task, message, job_db, producer,
     worker.asyncio.sleep.assert_not_awaited()
 
 
+@pytest.mark.integration
 async def test_dlq_failure_no_commit(client, task, message, job_db, producer, consumer, monkeypatch):
     monkeypatch.setattr(worker, "predict_item", AsyncMock(side_effect=worker.PermanentModerationError("bad")))
     producer.send_and_wait.side_effect = TimeoutError("DLQ offline")
@@ -215,6 +232,7 @@ async def test_dlq_failure_no_commit(client, task, message, job_db, producer, co
     assert (await client.get(f"/moderation_result/{task[1]}")).json()["status"] == "pending"
 
 
+@pytest.mark.integration
 async def test_invalid_event(job_db, producer, consumer):
     msg = SimpleNamespace(value=b"invalid json", key=b"1", topic=MODERATION_TOPIC, partition=0, offset=0)
     await worker.consume_message(consumer, producer, msg)
@@ -235,6 +253,7 @@ def test_backoff(attempt, jitter, monkeypatch):
         assert delay >= worker.backoff_delay(attempt - 1)
 
 
+@pytest.mark.integration
 async def test_audit(client, task, tmp_path, monkeypatch):
     path = tmp_path / "predictions.jsonl"
     monkeypatch.setattr(audit, "AUDIT_LOG", path)
@@ -250,6 +269,7 @@ async def test_audit(client, task, tmp_path, monkeypatch):
         assert datetime.fromisoformat(row["timestamp"]).tzinfo is not None
 
 
+@pytest.mark.integration
 async def test_audit_failure(client, task, monkeypatch):
     def fail(*args):
         raise OSError("disk full")
@@ -258,14 +278,17 @@ async def test_audit_failure(client, task, monkeypatch):
     assert response.status_code == 200 and response.json() is True
 
 
-async def test_monitor(connection, task, job_db):
+@pytest.mark.integration
+async def test_monitor(connection, task, job_db, cache):
     await connection.execute("UPDATE moderation_results SET created_at = now() - interval '11 minutes' WHERE id = $1", task[1])
     await connection.execute("UPDATE outbox SET created_at = now() - interval '12 minutes' WHERE (payload->>'task_id')::int = $1", task[1])
     metrics = await monitor.collect_metrics()
     assert metrics["ok"] and metrics["alert"]
     assert metrics["pending_count"] >= 1 and metrics["oldest_pending_age_s"] >= 660
     assert metrics["unpublished_count"] >= 1 and metrics["oldest_unpublished_age_s"] >= 720
-    await ModerationTaskRepository(connection).fail(task[1], "test")
+    tasks = ModerationTaskRepository(connection, cache)
+    async with tasks.mutation(task[1]):
+        await tasks.fail(task[1], "test")
     assert (await monitor.collect_metrics())["failed_last_hour"] >= 1
 
 
