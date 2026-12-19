@@ -179,6 +179,11 @@
           "expr": "http_in_flight_requests{job=\"api\"}",
           "legendFormat": "in flight",
           "refId": "A"
+        },
+        {
+          "expr": "model_in_flight{job=\"api\"}",
+          "legendFormat": "model calls",
+          "refId": "B"
         }
       ]
     },
@@ -696,6 +701,11 @@
           "expr": "sum(rate(http_requests_total{job=\"api\",status=\"503\"}[30s]))",
           "legendFormat": "503",
           "refId": "A"
+        },
+        {
+          "expr": "sum(rate(model_rejected_total{job=\"api\"}[30s]))",
+          "legendFormat": "rejected by model queue",
+          "refId": "B"
         }
       ]
     },

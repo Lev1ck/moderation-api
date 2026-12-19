@@ -1,7 +1,8 @@
 import asyncio
 import logging
 
-from hw3.database import get_pg_connection
+from clients.postgres import get_pg_connection
+from observability.tracing import configure_logging
 
 LOCK_ID = 5_000_001
 logger = logging.getLogger(__name__)
@@ -33,5 +34,5 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     raise SystemExit(asyncio.run(main()))

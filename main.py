@@ -1,13 +1,21 @@
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 
+import asyncpg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from hw3.settings import MODEL_MAX_CONCURRENCY
-from hw6.metrics import RequestMetrics, metrics
-from hw6.tracing import TraceMiddleware
+from clients.postgres import DatabaseUnavailable
+from clients.redis import get_redis_storage
+from observability.metrics import RequestMetrics, metrics, pool_limit, pool_used
+from observability.tracing import TraceMiddleware, configure_logging
 from routers.predict import router as predict_router
+from routers.tasks import router as task_router
+from services.bulkhead import ModelBusy
+from services.moderation import ModelError
+from settings import MODEL_MAX_CONCURRENCY, get_dsn
 
 
 async def validation_error_handler(_: Request, exc: RequestValidationError):
@@ -19,7 +27,7 @@ async def validation_error_handler(_: Request, exc: RequestValidationError):
 
 
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "Ad Moderation API"}
 
 
 def create_app(*, lifespan=None) -> FastAPI:
@@ -35,14 +43,43 @@ def create_app(*, lifespan=None) -> FastAPI:
 
     app.get("/metrics", include_in_schema=False)(metrics)
 
+    @app.exception_handler(ModelBusy)
+    async def busy(request, exc):
+        return JSONResponse({"detail": "Model busy. Retry later."}, status_code=503,
+                            headers={"Retry-After": "1"})
+
     @app.exception_handler(TimeoutError)
     async def model_timeout(request, exc):
         return JSONResponse({"detail": "Model timeout. Try /async_predict."}, status_code=503)
 
     app.include_router(predict_router)
+    app.include_router(task_router)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
     app.get("/")(root)
     return app
 
 
-app = create_app()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with asyncpg.create_pool(get_dsn(), min_size=0) as pool, get_redis_storage() as cache:
+        app.state.pool = pool
+        pool_used.set_function(lambda: pool.get_size() - pool.get_idle_size())
+        pool_limit.set(pool.get_max_size())
+        app.state.cache = cache
+        yield
+
+
+if logging.getLogger("uvicorn").handlers:
+    configure_logging()
+
+app = create_app(lifespan=lifespan)
+
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_error(_: Request, exc: DatabaseUnavailable):
+    return JSONResponse({"detail": "Database unavailable"}, status_code=503)
+
+
+@app.exception_handler(ModelError)
+async def model_error(_: Request, exc: ModelError):
+    return JSONResponse({"detail": "Prediction failed"}, status_code=500)

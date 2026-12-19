@@ -1,16 +1,11 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
-from hw6.bulkhead import predict_sync
-from repositories.moderation import ModerationRepository
 from schemas.moderation import PredictionRequest
 from services.audit import audit_prediction
-from services.moderation import ModerationService
+from services.bulkhead import ModelBusy, predict_sync
+from services.moderation import ModerationService, get_service
 
 router = APIRouter()
-
-
-def get_service() -> ModerationService:
-    return ModerationService(ModerationRepository())
 
 
 @router.post(
@@ -25,8 +20,8 @@ async def predict(
     service: ModerationService = Depends(get_service),
 ) -> bool:
     try:
-        result = await predict_sync(request, service, ad)
-    except (TimeoutError, HTTPException):
+        result = await predict_sync(request.app.state.model_slots, service, ad)
+    except (TimeoutError, ModelBusy):
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Prediction failed") from exc

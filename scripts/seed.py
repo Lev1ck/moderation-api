@@ -2,15 +2,15 @@ import asyncio
 import json
 from pathlib import Path
 
-from hw3.database import get_pg_connection
-from hw3.repositories import UserRepository
+from clients.postgres import get_pg_connection
+from repositories.advertisements import UserRepository
 
 
 async def seed():
     async with get_pg_connection() as db, db.transaction():
         seller = await UserRepository(db).create("Load", "Test", False)
         rows = await db.fetch("""
-            INSERT INTO items (seller_id, name, description, category, images_qty)
+            INSERT INTO advertisements (seller_id, name, description, category, images_qty)
             SELECT $1, 'Load ' || n, 'Test', 1, n % 3 FROM generate_series(1, 1000) n
             RETURNING id
         """, seller)

@@ -2,7 +2,7 @@ import asyncio
 import fcntl
 from datetime import datetime, timezone
 
-from hw3.database import get_pg_connection
+from clients.postgres import get_pg_connection
 from services.audit import LOGS_DIR, append_json_line
 
 LOG_FILE = LOGS_DIR / "moderation_monitor.log"
@@ -11,7 +11,7 @@ ALERT_AGE_S = 600
 
 
 async def collect_metrics() -> dict:
-    record = {"checked_at": datetime.now(timezone.utc).isoformat()}
+    record = {"trace_id": None, "checked_at": datetime.now(timezone.utc).isoformat()}
     try:
         async with get_pg_connection() as connection:
             row = await connection.fetchrow(
