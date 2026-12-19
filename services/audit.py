@@ -3,6 +3,8 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
+from hw6.tracing import trace_id
+
 LOGS_DIR = Path(__file__).resolve().parents[1] / "logs"
 AUDIT_LOG = LOGS_DIR / "predictions.jsonl"
 logger = logging.getLogger(__name__)
@@ -18,6 +20,7 @@ def audit_prediction(item_id: int, is_violation: bool, endpoint: str) -> None:
     try:
         append_json_line(AUDIT_LOG, {
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "trace_id": trace_id.get(),
             "item_id": item_id,
             "is_violation": is_violation,
             "endpoint": endpoint,

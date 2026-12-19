@@ -317,3 +317,33 @@ def test_monitor_lock(tmp_path, monkeypatch):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert monitor.main() == 0
     collect.assert_not_awaited()
+
+
+@pytest.mark.integration
+async def test_trace_chain(client, connection, create_ad, job_db, producer, consumer):
+    from hw6.tracing import trace_id
+
+    _, item = await create_ad(False, 1)
+    response = await client.post("/async_predict", json={"item_id": item},
+                                 headers={"X-Request-ID": "trace-test"})
+    assert response.headers["X-Request-ID"] == "trace-test"
+    task_id = response.json()["task_id"]
+    await connection.execute(
+        "UPDATE outbox SET published_at = now() WHERE (payload->>'task_id')::int <> $1", task_id,
+    )
+    assert await connection.fetchval(
+        "SELECT trace_id FROM outbox WHERE (payload->>'task_id')::int = $1", task_id,
+    ) == "trace-test"
+    await relay.publish_batch(producer)
+    message = producer.send_and_wait.await_args.kwargs
+    assert message["headers"] == [("trace_id", b"trace-test")]
+    msg = SimpleNamespace(topic=MODERATION_TOPIC, partition=0, offset=0,
+                          value=json.dumps(message["value"]).encode(), headers=message["headers"])
+
+    async def commit(offsets):
+        assert trace_id.get() == "trace-test"
+
+    consumer.commit.side_effect = commit
+    await worker.consume_message(consumer, producer, msg)
+    consumer.commit.assert_awaited_once()
+    assert trace_id.get() is None
