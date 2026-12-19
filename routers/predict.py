@@ -24,6 +24,8 @@ async def predict(
 ) -> bool:
     try:
         result = await service.predict_async(ad)
+    except TimeoutError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Prediction failed") from exc
     background_tasks.add_task(audit_prediction, ad.item_id, result, "/predict")

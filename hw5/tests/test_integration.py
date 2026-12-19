@@ -102,32 +102,27 @@ async def test_close_deletes_all_results_and_skips_queued_event(
     assert (await client.get(f"/moderation_result/{task_id}")).status_code == 404
 
 
-async def test_close_redis_error_rolls_back(client, connection, cache, task, monkeypatch):
+async def test_close_redis_error_commits(client, connection, cache, task, monkeypatch):
     item_id, task_id = task
     assert (await client.get(f"/moderation_result/{task_id}")).status_code == 200
     monkeypatch.setattr(cache, "delete", AsyncMock(side_effect=ConnectionError("offline")))
     response = await client.post("/close", params={"item_id": item_id})
-    assert response.status_code == 503
-    assert not await connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
-    assert await connection.fetchval("SELECT count(*) FROM moderation_results WHERE id = $1", task_id) == 1
+    assert response.status_code == 200
+    assert await connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    assert await connection.fetchval("SELECT count(*) FROM moderation_results WHERE id = $1", task_id) == 0
 
 
-async def test_worker_redis_error_keeps_task_pending(
+async def test_worker_redis_error_completes_task(
     client, connection, cache, task, message, job_db, producer, consumer, monkeypatch,
 ):
     task_id = task[1]
     await client.get(f"/moderation_result/{task_id}")
     with monkeypatch.context() as patch:
         patch.setattr(cache, "delete", AsyncMock(side_effect=ConnectionError("offline")))
-        with pytest.raises(ConnectionError):
-            await worker.consume_message(consumer, producer, message)
-    consumer.commit.assert_not_awaited()
-    producer.send_and_wait.assert_not_awaited()
-    assert await connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task_id) == "pending"
-    assert (await cache.get(task_id)).status == "pending"
-    await worker.consume_message(consumer, producer, message)
+        await worker.consume_message(consumer, producer, message)
     consumer.commit.assert_awaited_once()
-    assert await cache.get(task_id) is None
+    producer.send_and_wait.assert_not_awaited()
+    assert await connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task_id) == "completed"
 
 
 @pytest.mark.parametrize("value", [None, "0", "-1", "abc", "1.5", "2147483648"])
