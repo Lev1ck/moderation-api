@@ -8,6 +8,8 @@ BUCKETS = (.001, .003, .005, .01, .025, .05, .1, .2, .3, .35, .4, .5, .75, 1, 2,
 requests = Counter("http_requests_total", "HTTP responses", ["method", "path", "status"])
 duration = Histogram("http_request_duration_seconds", "HTTP latency", ["method", "path"], buckets=BUCKETS)
 in_flight = Gauge("http_in_flight_requests", "Active HTTP requests")
+model_in_flight = Gauge("model_in_flight", "Running synchronous model calls")
+model_rejected = Counter("model_rejected_total", "Requests rejected by the model queue")
 predictions = Counter("model_predictions_total", "Model outcomes", ["result"])
 model_time = Histogram("model_prediction_duration_seconds", "Model latency", buckets=BUCKETS)
 cache_requests = Counter("cache_requests_total", "Cache lookups and errors", ["result"])

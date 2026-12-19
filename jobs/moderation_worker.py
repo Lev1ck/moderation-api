@@ -21,6 +21,7 @@ from hw3.prediction_storage import RedisPredictionStorage, get_redis_storage
 from hw3.repositories import ItemRepository
 from hw3.schemas import MAX_ID, ModerationEvent
 from hw3.settings import MODERATION_DLQ_TOPIC
+from hw6.tracing import configure_logging, trace, trace_id
 from jobs.kafka import get_kafka_consumer, get_kafka_producer
 from routers.predict import get_service
 from services.moderation import ModelError
@@ -153,6 +154,7 @@ async def send_to_dlq(producer, msg, error: Exception, attempts: int) -> None:
         producer.send_and_wait(
             MODERATION_DLQ_TOPIC,
             key=msg.key,
+            headers=[("trace_id", trace_id.get().encode())] if trace_id.get() else [],
             value={
                 "original": original_message(msg.value),
                 "error_type": type(error).__name__,
@@ -198,7 +200,9 @@ async def process_message(producer, msg) -> None:
     try:
         event = parse_event(msg.value)
         completed = await handle_with_retry(event)
-        messages_total.labels("completed" if completed else "duplicate").inc()
+        status = "completed" if completed else "duplicate"
+        messages_total.labels(status).inc()
+        logger.info("Moderation %s task_id=%s", status, event.task_id)
     except (TemporaryModerationError, PermanentModerationError) as error:
         logger.warning("Moderation failed: %s", error)
         await finalize_failure(producer, msg, error)
@@ -206,8 +210,11 @@ async def process_message(producer, msg) -> None:
 
 
 async def consume_message(consumer, producer, msg) -> None:
-    await process_message(producer, msg)
-    await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
+    headers = dict(getattr(msg, "headers", None) or [])
+    value = (headers.get("trace_id") or b"").decode("ascii", errors="replace")
+    with trace(value):
+        await process_message(producer, msg)
+        await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
 
 
 async def consume_until_stopped(consumer, producer, stop: asyncio.Event) -> None:
@@ -248,7 +255,7 @@ async def run_worker(stop: asyncio.Event) -> None:
 
 if __name__ == "__main__":
     start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

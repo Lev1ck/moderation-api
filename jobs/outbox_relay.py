@@ -7,6 +7,7 @@ from prometheus_client import Gauge, start_http_server
 
 from hw3.database import get_pg_connection
 from hw3.outbox import OutboxRepository
+from hw6.tracing import configure_logging, trace
 from jobs.kafka import get_kafka_producer
 
 BATCH_SIZE = 100
@@ -23,12 +24,15 @@ async def publish_batch(producer, limit: int = BATCH_SIZE) -> int:
             outbox = OutboxRepository(connection)
             rows = await outbox.select_unpublished_for_update(limit)
             for row in rows:
-                await asyncio.wait_for(
-                    producer.send_and_wait(
-                        row["topic"], key=row["key"].encode("utf-8"), value=row["payload"],
-                    ),
-                    timeout=SEND_TIMEOUT_S,
-                )
+                with trace(row["trace_id"]) as current:
+                    await asyncio.wait_for(
+                        producer.send_and_wait(
+                            row["topic"], key=row["key"].encode(), value=row["payload"],
+                            headers=[("trace_id", current.encode())],
+                        ),
+                        timeout=SEND_TIMEOUT_S,
+                    )
+                    logger.info("Published task_id=%s", row["payload"].get("task_id"))
             if rows:
                 await outbox.mark_published([row["id"] for row in rows])
             return len(rows)
@@ -76,7 +80,7 @@ async def publish() -> None:
 
 if __name__ == "__main__":
     start_http_server(8002)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

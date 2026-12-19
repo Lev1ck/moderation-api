@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -13,6 +14,8 @@ from hw3.prediction_storage import RedisPredictionStorage, cache_call, get_redis
 from hw3.repositories import ItemRepository
 from hw3.schemas import MAX_ID, AsyncPredictionRequest, ModerationResult, TaskCreated
 from hw3.settings import DEFAULT_DSN, get_dsn
+from hw6.bulkhead import predict_sync
+from hw6.tracing import configure_logging
 from hw6.metrics import pool_limit, pool_used
 from main import create_app
 from routers.predict import get_service
@@ -42,6 +45,10 @@ def get_pool(request: Request):
 def get_cache(request: Request) -> RedisPredictionStorage:
     return request.app.state.cache
 
+
+logger = logging.getLogger(__name__)
+if logging.getLogger("uvicorn").handlers:
+    configure_logging()
 
 app = create_app(lifespan=lifespan)
 
@@ -80,6 +87,7 @@ async def ready(pool=Depends(get_pool), cache=Depends(get_cache)):
     400: {"description": "Invalid item ID"}, 404: {"description": "Item not found"},
 })
 async def simple_predict(
+    request: Request,
     item_id: Annotated[int, Query(gt=0, le=MAX_ID)],
     background_tasks: BackgroundTasks,
     pool: asyncpg.Pool = Depends(get_pool),
@@ -93,7 +101,7 @@ async def simple_predict(
     key = f"{cache.prefix}:item:{item_id}:{int(ad.is_verified_seller)}:{ad.images_qty}"
     value = await cache_call(cache.client.get, key, lookup=True)
     if value is None:
-        result = await service.predict_async(ad)
+        result = await predict_sync(request, service, ad)
         await cache_call(cache.client.set, key, int(result), ex=cache.ttl)
     else:
         result = value == b"1"
@@ -112,6 +120,7 @@ async def async_predict(
     task_id = await ModerationTaskRepository(connection, cache).create(data.item_id)
     if task_id is None:
         raise HTTPException(404, "Item not found")
+    logger.info("Queued task_id=%s", task_id)
     return TaskCreated(task_id=task_id)
 
 

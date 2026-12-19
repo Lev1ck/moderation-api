@@ -158,3 +158,45 @@ async def test_worker_timeout(monkeypatch):
                         AsyncMock(side_effect=TimeoutError()))
     with pytest.raises(worker.TemporaryModerationError, match="Model timeout"):
         await worker.predict_item(PredictionRequest(**AD))
+
+
+async def test_shared_slots_and_recovery(api, monkeypatch):
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold(self, ad):
+        entered.set()
+        await finish.wait()
+        return False
+
+    monkeypatch.setattr(app.state, "model_slots", asyncio.Semaphore(1))
+    monkeypatch.setattr(settings, "MODEL_QUEUE_TIMEOUT_S", .01)
+    monkeypatch.setattr("services.moderation.ModerationService.predict_async", hold)
+    active = sample("model_in_flight")
+    rejected = sample("model_rejected_total")
+    first = asyncio.create_task(api.post("/predict", json=AD))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert sample("model_in_flight") == active + 1
+        for url in ("/simple_predict?item_id=1", "/predict"):
+            response = await api.post(url, json=AD)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "1"
+        assert sample("model_rejected_total") - rejected == 2
+    finally:
+        finish.set()
+        await first
+    assert sample("model_in_flight") == active
+    assert (await api.post("/simple_predict?item_id=1")).status_code == 200
+
+
+async def test_trace_isolation(api):
+    from hw6.tracing import trace_id
+
+    responses = await asyncio.gather(*[
+        api.get("/", headers={"X-Request-ID": value}) for value in ("one", "two")
+    ])
+    assert [r.headers["X-Request-ID"] for r in responses] == ["one", "two"]
+    generated = (await api.get("/missing")).headers["X-Request-ID"]
+    assert generated and generated != (await api.get("/")).headers["X-Request-ID"]
+    assert trace_id.get() is None
+    assert 'trace_id=' not in (await api.get("/metrics")).text
