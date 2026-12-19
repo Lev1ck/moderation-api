@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import random
 import signal
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from uuid import UUID
 import asyncpg
 from aiokafka import TopicPartition
 from aiokafka.errors import KafkaError
+from prometheus_client import Counter, Histogram, start_http_server
 from pydantic import ValidationError
 from redis.exceptions import RedisError
 
@@ -21,16 +23,21 @@ from hw3.schemas import MAX_ID, ModerationEvent
 from hw3.settings import MODERATION_DLQ_TOPIC
 from jobs.kafka import get_kafka_consumer, get_kafka_producer
 from routers.predict import get_service
+from services.moderation import ModelError
 
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_S = 0.5
 BACKOFF_CAP_S = 10.0
 BACKOFF_JITTER_S = 0.5
-MODEL_TIMEOUT_S = 15
 RECONNECT_INTERVAL_S = 5
 DLQ_TIMEOUT_S = 10
 
 logger = logging.getLogger(__name__)
+messages_total = Counter("moderation_messages_total", "Message outcomes", ["status"])
+retries = Counter("moderation_retries_total", "Additional attempts")
+dlq = Counter("moderation_dlq_total", "Acknowledged DLQ writes")
+e2e = Histogram("moderation_task_e2e_seconds", "Task creation to persisted result",
+                buckets=(.1, .5, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300, 600))
 
 
 class TemporaryModerationError(Exception):
@@ -60,17 +67,36 @@ def backoff_delay(attempt: int) -> float:
     return min(BACKOFF_BASE_S * 2 ** attempt, BACKOFF_CAP_S) + random.uniform(0, BACKOFF_JITTER_S)
 
 
-async def predict_item(connection: asyncpg.Connection, item_id: int) -> bool:
-    ad = await ItemRepository(connection).for_prediction(item_id)
-    if ad is None:
-        raise PermanentModerationError(f"Item {item_id} not found")
-    return await asyncio.wait_for(
-        get_service().predict_async(ad), timeout=MODEL_TIMEOUT_S,
-    )
+async def predict_item(ad) -> bool:
+    try:
+        return await get_service().predict_async(ad)
+    except (TimeoutError, ModelError) as error:
+        raise TemporaryModerationError(str(error) or "Model timeout") from error
 
 
-async def handle_event(connection: asyncpg.Connection, event: ModerationEvent,
-                       cache: RedisPredictionStorage) -> bool:
+async def handle_event(event: ModerationEvent) -> bool:
+    async with get_pg_connection() as connection:
+        status = await connection.fetchval(
+            "SELECT status FROM moderation_results WHERE id = $1 AND item_id = $2",
+            event.task_id, event.item_id,
+        )
+        items = ItemRepository(connection)
+        if status is None:
+            if await items.is_closed(event.item_id):
+                return False
+            raise PermanentModerationError(f"Invalid task {event.task_id} for item {event.item_id}")
+        if status != "pending":
+            return False
+        ad = await items.for_prediction(event.item_id)
+        if ad is None:
+            raise PermanentModerationError(f"Item {event.item_id} not found")
+
+    result = await predict_item(ad)
+    async with get_pg_connection() as connection, get_redis_storage() as cache:
+        return await save_result(connection, cache, event, result)
+
+
+async def save_result(connection, cache: RedisPredictionStorage, event: ModerationEvent, result: bool):
     tasks = ModerationTaskRepository(connection, cache)
     async with tasks.mutation(event.task_id):
         if not await tasks.claim_event(event.event_id):
@@ -87,22 +113,22 @@ async def handle_event(connection: asyncpg.Connection, event: ModerationEvent,
             logger.info("Task %s is already finalized", event.task_id)
             return False
 
-        result = await predict_item(connection, event.item_id)
         await tasks.complete(event.task_id, result)
-        return True
+    e2e.observe(max(0, (datetime.now(timezone.utc) - task["created_at"]).total_seconds()))
+    return True
 
 
 async def handle_with_retry(event: ModerationEvent) -> bool:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            async with get_pg_connection() as connection, get_redis_storage() as cache:
-                return await handle_event(connection, event, cache)
+            return await handle_event(event)
         except RETRYABLE_ERRORS as error:
             logger.warning("Temporary error, attempt %s/%s: %s", attempt + 1, MAX_ATTEMPTS, error)
             if attempt + 1 == MAX_ATTEMPTS:
                 failure = TemporaryModerationError(str(error) or type(error).__name__)
                 failure.attempts = attempt + 1
                 raise failure from error
+            retries.inc()
             await asyncio.sleep(backoff_delay(attempt))
         except RedisError:
             raise
@@ -138,6 +164,7 @@ async def send_to_dlq(producer, msg, error: Exception, attempts: int) -> None:
         ),
         timeout=DLQ_TIMEOUT_S,
     )
+    dlq.inc()
 
 
 async def finalize_failure(producer, msg, error: Exception) -> None:
@@ -170,10 +197,12 @@ async def finalize_failure(producer, msg, error: Exception) -> None:
 async def process_message(producer, msg) -> None:
     try:
         event = parse_event(msg.value)
-        await handle_with_retry(event)
+        completed = await handle_with_retry(event)
+        messages_total.labels("completed" if completed else "duplicate").inc()
     except (TemporaryModerationError, PermanentModerationError) as error:
         logger.warning("Moderation failed: %s", error)
         await finalize_failure(producer, msg, error)
+        messages_total.labels("failed").inc()
 
 
 async def consume_message(consumer, producer, msg) -> None:
@@ -218,6 +247,7 @@ async def run_worker(stop: asyncio.Event) -> None:
 
 
 if __name__ == "__main__":
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         asyncio.run(main())

@@ -3,8 +3,9 @@ from uuid import UUID
 
 import asyncpg
 
+from hw3.database import acquire
 from hw3.outbox import OutboxRepository
-from hw3.prediction_storage import RedisPredictionStorage
+from hw3.prediction_storage import RedisPredictionStorage, cache_call, cache_lock
 from hw3.repositories import ItemRepository
 from hw3.schemas import ModerationResult
 from hw3.settings import MODERATION_TOPIC
@@ -41,24 +42,26 @@ class ModerationTaskRepository:
             return task["id"]
 
     async def get(self, task_id: int) -> ModerationResult | None:
-        result = await self.cache.get(task_id)
+        result = await cache_call(self.cache.get, task_id, lookup=True)
         if result is not None:
             return result
 
-        async with self.cache.lock(task_id):
-            result = await self.cache.get(task_id)
+        async with cache_lock(self.cache, task_id) as locked:
+            result = await cache_call(self.cache.get, task_id) if locked else None
             if result is not None:
                 return result
 
-            row = await self.connection.fetchrow(
-                """SELECT id AS task_id, status, is_violation, error_message
-                   FROM moderation_results WHERE id = $1""",
-                task_id,
-            )
+            async with acquire(self.connection) as connection:
+                row = await connection.fetchrow(
+                    """SELECT id AS task_id, status, is_violation, error_message
+                       FROM moderation_results WHERE id = $1""",
+                    task_id,
+                )
             if row is None:
                 return None
             result = ModerationResult(**dict(row))
-            await self.cache.set(task_id, result)
+            if locked:
+                await cache_call(self.cache.set, task_id, result)
             return result
 
     @asynccontextmanager
@@ -67,8 +70,8 @@ class ModerationTaskRepository:
         async with AsyncExitStack() as locks:
             async with self.connection.transaction():
                 yield
-                await locks.enter_async_context(self.cache.lock(task_id))
-                await self.cache.delete(task_id)
+                await locks.enter_async_context(cache_lock(self.cache, task_id))
+                await cache_call(self.cache.delete, task_id)
 
     async def close_item(self, item_id: int) -> bool:
         async with AsyncExitStack() as locks:
@@ -79,13 +82,13 @@ class ModerationTaskRepository:
                     "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id,
                 )
                 for task_id in sorted(row["id"] for row in rows):
-                    await locks.enter_async_context(self.cache.lock(task_id))
-                    await self.cache.delete(task_id)
+                    await locks.enter_async_context(cache_lock(self.cache, task_id))
+                    await cache_call(self.cache.delete, task_id)
         return True
 
     async def get_for_update(self, task_id: int):
         return await self.connection.fetchrow(
-            "SELECT item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE",
+            "SELECT item_id, status, created_at FROM moderation_results WHERE id = $1 FOR UPDATE",
             task_id,
         )
 

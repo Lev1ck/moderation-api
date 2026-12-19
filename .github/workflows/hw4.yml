@@ -60,9 +60,10 @@ jobs:
       - name: Verify three workers and capture Consumer Groups
         run: |
           mkdir -p logs
+          export MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3
           python -m jobs.moderation_worker > logs/worker-1.log 2>&1 & W1=$!
-          python -m jobs.moderation_worker > logs/worker-2.log 2>&1 & W2=$!
-          python -m jobs.moderation_worker > logs/worker-3.log 2>&1 & W3=$!
+          WORKER_METRICS_PORT=8011 python -m jobs.moderation_worker > logs/worker-2.log 2>&1 & W2=$!
+          WORKER_METRICS_PORT=8012 python -m jobs.moderation_worker > logs/worker-3.log 2>&1 & W3=$!
           trap 'kill -TERM "$W1" "$W2" "$W3" 2>/dev/null || true' EXIT
           python -m hw4.capture_consumer_groups
           kill -TERM "$W1" "$W2" "$W3"

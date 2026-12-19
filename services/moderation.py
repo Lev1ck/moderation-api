@@ -1,8 +1,15 @@
+import asyncio
 from asyncio import sleep, to_thread
-from random import uniform
+from random import random, uniform
 
+from hw3 import settings
+from hw6.metrics import model_time, predictions
 from repositories.moderation import ModerationRepository
 from schemas.moderation import PredictionRequest
+
+
+class ModelError(Exception):
+    pass
 
 
 class ModerationService:
@@ -16,5 +23,18 @@ class ModerationService:
         )
 
     async def predict_async(self, ad: PredictionRequest) -> bool:
-        await sleep(uniform(0.1, 6.0))
-        return await to_thread(self.predict, ad)
+        with model_time.time():
+            try:
+                async with asyncio.timeout(settings.MODEL_TIMEOUT_S):
+                    await sleep(uniform(settings.MODEL_DELAY_MIN_S, settings.MODEL_DELAY_MAX_S))
+                    if random() < settings.MODEL_FAILURE_RATE:
+                        raise ModelError("Injected model failure")
+                    result = await to_thread(self.predict, ad)
+            except TimeoutError:
+                predictions.labels("timeout").inc()
+                raise
+            except Exception:
+                predictions.labels("error").inc()
+                raise
+            predictions.labels("violation" if result else "ok").inc()
+            return result

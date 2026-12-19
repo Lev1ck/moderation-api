@@ -3,6 +3,7 @@ import logging
 
 import asyncpg
 from aiokafka.errors import KafkaError
+from prometheus_client import Gauge, start_http_server
 
 from hw3.database import get_pg_connection
 from hw3.outbox import OutboxRepository
@@ -33,7 +34,32 @@ async def publish_batch(producer, limit: int = BATCH_SIZE) -> int:
             return len(rows)
 
 
+unpublished = Gauge("outbox_unpublished", "Unpublished outbox rows")
+oldest = Gauge("outbox_oldest_unpublished_age_seconds", "Age of oldest unpublished row")
+
+
+async def monitor_outbox():
+    while True:
+        try:
+            async with get_pg_connection() as connection:
+                count, age = await connection.fetchrow("""
+                    SELECT count(*), coalesce(extract(epoch FROM now() - min(created_at)), 0)
+                    FROM outbox WHERE published_at IS NULL
+                """)
+                unpublished.set(count)
+                oldest.set(float(age))
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
+            logger.warning("Cannot measure outbox: %s", error)
+            unpublished.set(float("nan"))
+            oldest.set(float("nan"))
+        await asyncio.sleep(5)
+
+
 async def main() -> None:
+    await asyncio.gather(monitor_outbox(), publish())
+
+
+async def publish() -> None:
     while True:
         try:
             async with get_kafka_producer() as producer:
@@ -49,6 +75,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    start_http_server(8002)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         asyncio.run(main())

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from aiokafka import TopicPartition
+from prometheus_client import REGISTRY
 
 from hw3.moderation_tasks import ModerationTaskRepository
 from hw3.outbox import OutboxRepository
@@ -187,12 +188,16 @@ async def test_duplicate(client, connection, task, message, job_db, producer, co
 @pytest.mark.integration
 async def test_retry(client, task, message, job_db, producer, consumer, monkeypatch,
                      failures, expected_status, attempts):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     predict = AsyncMock(side_effect=failures)
     monkeypatch.setattr(worker, "predict_item", predict)
     await worker.consume_message(consumer, producer, message)
     result = (await client.get(f"/moderation_result/{task[1]}")).json()
     assert result["status"] == expected_status
     assert predict.await_count == attempts
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == int(expected_status == "failed")
     assert worker.asyncio.sleep.await_count == attempts - 1
     consumer.commit.assert_awaited_once_with({TopicPartition(MODERATION_TOPIC, 1): 8})
     if expected_status == "completed":
