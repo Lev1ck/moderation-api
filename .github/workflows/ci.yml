@@ -1,0 +1,76 @@
+name: Moderation CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: hw
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hw"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pip install --no-deps yandex-pgmigrate==1.0.13
+      - run: pgmigrate -d db -t latest migrate
+      - run: python -m pytest -q -m "not integration"
+      - run: python -m pytest -q -m integration
+      - run: python -m pytest -q -m integration
+
+  scaling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt playwright
+      - run: pip install --no-deps yandex-pgmigrate==1.0.13
+      - run: python -m playwright install --with-deps chromium
+      - run: docker compose up -d --wait
+      - run: sh docker/redpanda/create_topics.sh
+      - run: pgmigrate -d db -t latest migrate
+      - name: Verify three workers and capture Consumer Groups
+        run: |
+          mkdir -p logs
+          export MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3
+          python -m workers.moderation_worker > logs/worker-1.log 2>&1 & W1=$!
+          WORKER_METRICS_PORT=8011 python -m workers.moderation_worker > logs/worker-2.log 2>&1 & W2=$!
+          WORKER_METRICS_PORT=8012 python -m workers.moderation_worker > logs/worker-3.log 2>&1 & W3=$!
+          trap 'kill -TERM "$W1" "$W2" "$W3" 2>/dev/null || true' EXIT
+          python -m scripts.capture_consumer_groups
+          kill -TERM "$W1" "$W2" "$W3"
+          wait "$W1"
+          wait "$W2"
+          wait "$W3"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consumer-groups
+          path: logs/
+      - run: docker compose down -v
+        if: always()

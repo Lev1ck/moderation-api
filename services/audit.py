@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
-from hw6.tracing import trace_id
+from observability.tracing import trace_id
 
 LOGS_DIR = Path(__file__).resolve().parents[1] / "logs"
 AUDIT_LOG = LOGS_DIR / "predictions.jsonl"

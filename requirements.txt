@@ -3,3 +3,9 @@ pydantic>=2,<3
 httpx>=0.27,<1
 pytest>=8,<10
 prometheus-client>=0.21,<1
+asyncpg
+psycopg2-binary>=2.9.11
+PyYAML>=6.0.3
+sqlparse>=0.5.5
+aiokafka==0.12.0
+redis>=5,<7

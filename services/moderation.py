@@ -2,8 +2,8 @@ import asyncio
 from asyncio import sleep, to_thread
 from random import random, uniform
 
-from hw3 import settings
-from hw6.metrics import model_time, predictions
+import settings
+from observability.metrics import model_time, predictions
 from repositories.moderation import ModerationRepository
 from schemas.moderation import PredictionRequest
 
@@ -38,3 +38,7 @@ class ModerationService:
                 raise
             predictions.labels("violation" if result else "ok").inc()
             return result
+
+
+def get_service() -> ModerationService:
+    return ModerationService(ModerationRepository())

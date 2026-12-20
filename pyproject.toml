@@ -1,2 +1,2 @@
 [tool.fastapi]
-entrypoint = "hw3.app:app"
+entrypoint = "main:app"
